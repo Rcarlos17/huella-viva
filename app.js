@@ -54,20 +54,43 @@ function seed(){return{n:13,
  productos:[{id:10,nombre:'Croquetas 5 kg',precio:450,stock:12,min:5},{id:11,nombre:'Antipulgas',precio:180,stock:3,min:5},{id:12,nombre:'Shampoo medicado',precio:120,stock:8,min:3}],
  ventas:[]}}
 const sha=async s=>{try{const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode('hv:'+s));return[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('')}catch(e){return'p:'+s}};
-let doc=null,okdb=false,wr=false,again=false,first=true;
+/* ===== Base de datos en línea (Supabase) ===== */
+const SB={url:'https://exalahlzgdyxmpkkkyvw.supabase.co',key:'sb_publishable_z766dhF1kFlcl916sFGc_Q_P3Ccn1i4'};
+const COLS=['clientes','mascotas','citas','vacunas','consultas','productos','ventas','users'];
+const nid=()=>Date.now()*1000+Math.floor(Math.random()*1000);
+const uid=s=>{let a=0xdeadbeef,b=0x41c6ce57;for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);a=Math.imul(a^c,2654435761);b=Math.imul(b^c,1597334677)}a=Math.imul(a^(a>>>16),2246822507)^Math.imul(b^(b>>>13),3266489909);b=Math.imul(b^(b>>>16),2246822507)^Math.imul(a^(a>>>13),3266489909);return 4294967296*(2097151&b)+(a>>>0)};
+let okdb=false,wr=false,again=false,dirty=false,first=true,snap={};
 function load(){try{const x=localStorage.getItem('huellaviva');if(x)return JSON.parse(x)}catch(e){}return mem||seed()}
 function sync(t){const e=document.querySelector('.sync');if(e)e.textContent=t}
-async function push(){if(!doc)return;if(wr){again=true;return}wr=true;
- try{await doc.set({json:JSON.stringify(DB)});okdb=true;sync('Datos sincronizados en línea')}catch(e){okdb=false;sync('Modo local: sin permiso para guardar en línea')}
+async function sb(path,o={}){const r=await fetch(SB.url+'/rest/v1/'+path,{...o,headers:{apikey:SB.key,'Content-Type':'application/json',...(o.headers||{})}});
+ if(!r.ok)throw new Error(r.status+' '+await r.text());const t=await r.text();return t?JSON.parse(t):null}
+const fix=d=>{COLS.forEach(c=>{if(!Array.isArray(d[c]))d[c]=[]});d.users.forEach(u=>{if(!u.id)u.id=uid(u.u)});return d};
+const cs=x=>JSON.stringify(x,(k,v)=>v&&typeof v=='object'&&!Array.isArray(v)?Object.keys(v).sort().reduce((o,q)=>(o[q]=v[q],o),{}):v);
+const flat=d=>{const m={};COLS.forEach(c=>(d[c]||[]).forEach(x=>{m[c+':'+x.id]=cs(x)}));return m};
+const same=(a,b)=>{const k=Object.keys(a);return k.length==Object.keys(b).length&&k.every(x=>a[x]===b[x])};
+async function bajar(){let out=[],off=0;for(;;){const ch=await sb('registros?select=coleccion,id,data&order=coleccion,id&limit=1000&offset='+off);out=out.concat(ch||[]);if(!ch||ch.length<1000)break;off+=1000}return out}
+async function push(){if(wr){again=true;return}wr=true;dirty=true;
+ try{const cur=flat(DB),nuevos=[],cambios=[],borrar={};
+  for(const k in cur){const[c,id]=k.split(':');if(!(k in snap))nuevos.push({coleccion:c,id:+id,data:JSON.parse(cur[k])});else if(snap[k]!==cur[k])cambios.push([c,id,JSON.parse(cur[k])])}
+  for(const k in snap)if(!(k in cur)){const[c,id]=k.split(':');(borrar[c]=borrar[c]||[]).push(id)}
+  for(let i=0;i<nuevos.length;i+=200)await sb('registros?on_conflict=coleccion,id',{method:'POST',headers:{Prefer:'resolution=ignore-duplicates,return=minimal'},body:JSON.stringify(nuevos.slice(i,i+200))});
+  for(const[c,id,data]of cambios)await sb('registros?coleccion=eq.'+c+'&id=eq.'+id,{method:'PATCH',headers:{Prefer:'return=minimal'},body:JSON.stringify({data,actualizado:new Date().toISOString()})});
+  for(const c in borrar)await sb('registros?coleccion=eq.'+c+'&id=in.('+borrar[c].join(',')+')',{method:'DELETE',headers:{Prefer:'return=minimal'}});
+  snap=cur;dirty=false;okdb=true;sync('Datos sincronizados en línea');setTimeout(pull,500)}
+ catch(e){console.warn('Supabase push:',e.message);okdb=false;sync('Modo local en este dispositivo');setTimeout(()=>{if(dirty)push()},8000)}
  wr=false;if(again){again=false;push()}}
 function save(){mem=DB;try{localStorage.setItem('huellaviva',JSON.stringify(DB))}catch(e){}push();xsave()}
-async function initDb(){try{if(!window.claude)return;const db=await claude.use('db');if(!db)return;doc=db.doc('vet/estado');
- doc.onSnapshot(s=>{if(s.metadata.hasPendingWrites)return;const x=s.exists?s.data().json:null;
-  if(!x){if(first){first=false;push()}return}
-  first=false;okdb=true;
-  if(x!==JSON.stringify(DB)){DB=JSON.parse(x);DB.users=DB.users||[];DB.consultas=DB.consultas||[];mem=DB;xsave();if(me&&['panel','agenda','inicio'].includes(tab))go(tab)}
-  sync('Datos sincronizados en línea')},()=>{})}catch(e){}}
-DB=load();DB.users=DB.users||[];DB.consultas=DB.consultas||[];
+async function pull(){if(wr||dirty)return;
+ try{const rows=await bajar();
+  if(!rows.length&&first){first=false;await push();return}
+  first=false;
+  const d={};COLS.forEach(c=>d[c]=[]);rows.forEach(r=>{if(d[r.coleccion])d[r.coleccion].push(r.data)});fix(d);
+  const rm=flat(d);snap=rm;okdb=true;
+  if(!same(rm,flat(DB))){d.n=DB.n;DB=d;mem=DB;try{localStorage.setItem('huellaviva',JSON.stringify(DB))}catch(e){}xsave();if(me&&['panel','agenda','inicio'].includes(tab))go(tab)}
+  sync('Datos sincronizados en línea')}
+ catch(e){console.warn('Supabase pull:',e.message);okdb=false;sync('Modo local en este dispositivo')}}
+async function initDb(){await pull();setInterval(()=>{if(!document.hidden)pull()},5000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)pull()})}
+DB=fix(load());
 
 
 /* ===== Excel automático ===== */
@@ -144,7 +167,7 @@ function view(m){const c=M[m],f=c.f,rs=rows(m);
  <form class="card" onsubmit="add(event,'${m}')">${f.map(([k,l,t])=>`<label>${l}${inp(k,t)}</label>`).join('')}<button class="go">Guardar ${c.t.split(' ')[0].toLowerCase()}</button></form>
  <div class="wrap"><table><tr>${f.map(x=>`<th>${x[1]}</th>`).join('')}<th></th></tr>
  ${rs.map(r=>`<tr>${f.map(([k,,t])=>`<td>${show(r,k,t)}</td>`).join('')}<td>${me.rol=='cliente'?'':`<button class="x" onclick="del('${m}',${r.id})" title="Eliminar">${ICN.x}</button>`}</td></tr>`).join('')||'<tr><td>Aún no hay registros. Agrega el primero arriba.</td></tr>'}</table></div>`}
-function add(e,m){e.preventDefault();const o={id:DB.n++};
+function add(e,m){e.preventDefault();const o={id:nid()};
  M[m].f.forEach(([k,,t=''])=>{let v=e.target.elements[k].value;if(t=='number'||t.startsWith('rel:'))v=+v;o[k]=v});
  DB[m].push(o);save();go(tab)}
 function del(m,id){DB[m]=DB[m].filter(x=>x.id!=id);save();go(tab)}
@@ -159,7 +182,7 @@ function ventas(){const v=DB.ventas;
  <p><b>Total vendido: $${v.reduce((s,x)=>s+x.total,0)}</b></p>`}
 function vender(e){e.preventDefault();const p=find('productos',e.target.p.value),c=+e.target.c.value;
  if(!p.id||c>p.stock){go('ventas');$('#er').textContent='No hay stock suficiente para esa cantidad.';return}
- p.stock-=c;DB.ventas.push({id:DB.n++,fecha:today(),producto:p.nombre,cant:c,total:c*p.precio});save();go('ventas')}
+ p.stock-=c;DB.ventas.push({id:nid(),fecha:today(),producto:p.nombre,cant:c,total:c*p.precio});save();go('ventas')}
 
 function bars(o){const mx=Math.max(1,...Object.values(o));
  return Object.entries(o).map(([k,v])=>`<div class="bar"><span>${esc(k)}</span><i style="width:${v/mx*60}%"></i><span>${v}</span></div>`).join('')||'<div>Sin datos todavía.</div>'}
@@ -197,14 +220,14 @@ function login(m='in'){const r=m=='reg';
  <button class="go">${r?'Crear mi cuenta':'Entrar'}</button><small class="al" id="er"></small>
  ${r?'':'<button type="button" class="lk" onclick="olvide()">¿Olvidaste tu contraseña?</button>'}
  </form></div></section>`}
-async function ent(e){e.preventDefault();const a=e.target.u.value.trim().toLowerCase(),p=e.target.p.value,h=await sha(p);
+async function ent(e){e.preventDefault();const a=e.target.u.value.trim().toLowerCase(),p=e.target.p.value,h=await sha(p);await pull();
  const u=U.concat(DB.users).find(x=>x.u==a&&(x.p==p||x.h==h));
  if(!u){$('#er').textContent='Usuario o contraseña incorrectos.';return}
  me=u;go(R[u.rol][0]);xsave()}
-async function reg(e){e.preventDefault();const f=e.target,c=f.u.value.trim().toLowerCase(),h=await sha(f.p.value);
+async function reg(e){e.preventDefault();const f=e.target,c=f.u.value.trim().toLowerCase(),h=await sha(f.p.value);await pull();
  if(U.concat(DB.users).some(x=>x.u==c)){$('#er').textContent='Ese correo ya tiene cuenta. Entra con tu contraseña.';return}
- const id=DB.n++,nm=f.n.value.trim();DB.clientes.push({id,nombre:nm,telefono:f.t.value,correo:c});
- const u={u:c,h,rol:'cliente',n:nm,cid:id};DB.users.push(u);save();me=u;go('mascotas')}
+ const id=nid(),nm=f.n.value.trim();DB.clientes.push({id,nombre:nm,telefono:f.t.value,correo:c});
+ const u={id:uid(c),u:c,h,rol:'cliente',n:nm,cid:id};DB.users.push(u);save();me=u;go('mascotas')}
 
 const EM={Perro:ICN.paw,Gato:ICN.paw,Ave:ICN.paw,Conejo:ICN.paw,Otro:ICN.paw};
 const SUG={Perro:'rabia, parvovirus y múltiple, con refuerzo anual',Gato:'triple felina y rabia, con refuerzo anual',Ave:'revisión anual',Conejo:'revisión anual y vacunas según la zona',Otro:'revisión anual'};
@@ -229,7 +252,7 @@ function initCal(){const t=new Date().toTimeString().slice(0,5)>='18:30';
 function agendar(e){e.preventDefault();const f=e.target;
  if(!f.h.value){$('#er').textContent='Elige un día en el calendario y una hora disponible.';return}
  if(DB.citas.some(c=>c.fecha==f.f.value&&c.hora==f.h.value&&c.estado!='Cancelada')){slots(f.f.value);$('#er').textContent='Ese horario ya se ocupó. Elige otro.';return}
- DB.citas.push({id:DB.n++,mascotaId:+f.m.value,fecha:f.f.value,hora:f.h.value,motivo:f.mo.value,estado:'Pendiente'});save();go('citas')}
+ DB.citas.push({id:nid(),mascotaId:+f.m.value,fecha:f.f.value,hora:f.h.value,motivo:f.mo.value,estado:'Pendiente'});save();go('citas')}
 function est(id,v){find('citas',id).estado=v;save();go('agenda')}
 function agenda(){const hoy=today(),cs=DB.citas.filter(c=>c.fecha>=hoy&&c.fecha<=d(7)&&c.estado!='Cancelada').sort((a,b)=>(a.fecha+a.hora)<(b.fecha+b.hora)?-1:1),g={};
  cs.forEach(c=>(g[c.fecha]=g[c.fecha]||[]).push(c));
@@ -264,7 +287,7 @@ function evalSy(){const v=[...document.querySelectorAll('.sy input:checked')].ma
  $('#res').innerHTML=`<div class="card res ${lv[0]}"><h2>${lv[1]}</h2><p>${lv[2]}</p>${cb.length?`<p><b>Combinando lo que marcaste, podría tratarse de:</b></p><ul>${cb.map(x=>`<li>${esc(x)}</li>`).join('')}</ul>`:''}<h3>Qué podría tener ${nm} y qué hacer</h3>${det}${ex}${lv[0]=='u'?'':`<button class="go" onclick="go('agendar')">Agendar cita</button>`}<p><small>Esto es solo orientativo y no es un diagnóstico. Solo un veterinario puede decir con certeza qué tiene tu mascota, y nunca le des medicamentos para personas.</small></p></div>`;
  $('#res').scrollIntoView({behavior:'smooth'})}
 function addPet(e){e.preventDefault();const f=e.target;
- DB.mascotas.push({id:DB.n++,clienteId:me.cid,nombre:f.nombre.value.trim(),especie:f.especie.value,raza:f.raza.value.trim(),edad:+f.edad.value});save();go('mascotas')}
+ DB.mascotas.push({id:nid(),clienteId:me.cid,nombre:f.nombre.value.trim(),especie:f.especie.value,raza:f.raza.value.trim(),edad:+f.edad.value});save();go('mascotas')}
 function canc(id){find('citas',id).estado='Cancelada';save();go('citas')}
 function cl(t){
  const ms=DB.mascotas.filter(x=>x.clienteId==me.cid),cs=rows('citas').sort((a,b)=>(a.fecha+a.hora)<(b.fecha+b.hora)?-1:1),nom=id=>esc(find('mascotas',id).nombre);
@@ -295,8 +318,8 @@ async function envCod(e){e.preventDefault();const c=e.target.u.value.trim().toLo
  if(!MAIL.service||!MAIL.template||!MAIL.key){er.textContent='El envío de correos aún no está configurado en esta página.';return}
  const old=rsGet();
  if(old&&old.c==c&&Date.now()-old.t<60000){er.textContent='Espera un minuto antes de pedir otro código.';return}
- const u=DB.users.find(x=>x.u==c);
- if(!u){er.textContent=U.some(x=>x.u==c)?'Las cuentas del personal no tienen correo.':'Ese correo no tiene cuenta en este navegador. Crea la cuenta primero con "Crear cuenta".';return}
+ await pull();const u=DB.users.find(x=>x.u==c);
+ if(!u){er.textContent=U.some(x=>x.u==c)?'Las cuentas del personal no tienen correo.':'Ese correo no tiene cuenta. Crea la cuenta primero con "Crear cuenta".';return}
  const k=String(crypto.getRandomValues(new Uint32Array(1))[0]%1000000).padStart(6,'0');
  er.textContent='Enviando código...';
  try{const r=await fetch('https://api.emailjs.com/api/v1.0/email/send',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({service_id:MAIL.service,template_id:MAIL.template,user_id:MAIL.key,template_params:{to_email:c,nombre:u.n,codigo:k}})});
@@ -307,7 +330,7 @@ async function envCod(e){e.preventDefault();const c=e.target.u.value.trim().toLo
 async function cambiarPw(e){e.preventDefault();const f=e.target,er=$('#er'),s=rsGet();
  if(!s||s.c!=rc||Date.now()>s.exp||s.n>=5){er.textContent='El código venció o se agotaron los intentos. Pide uno nuevo.';return}
  if(!s.h||(await sha('k:'+f.k.value.trim()))!=s.h){s.n++;rsSet(s);er.textContent='Código incorrecto.';return}
- const u=DB.users.find(x=>x.u==s.c);if(!u){er.textContent='No se encontró la cuenta.';return}
+ await pull();const u=DB.users.find(x=>x.u==s.c);if(!u){er.textContent='No se encontró la cuenta.';return}
  u.h=await sha(f.p.value);delete u.p;save();rsSet(null);login();
  const m=$('#er');m.style.color='var(--a)';m.textContent='Contraseña cambiada. Ya puedes entrar.'}
 
